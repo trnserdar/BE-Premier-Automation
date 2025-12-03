@@ -48,6 +48,30 @@ ImagesAndSounds/
 
 **Note**: `scene-000` is **required** as the intro scene.
 
+### Split Audio Files (TTS Support)
+
+When TTS (Text-to-Speech) systems split long narrations into multiple files, the script automatically handles them:
+
+```
+ImagesAndSounds/
+├── scene-005.jpeg           (single image)
+├── scene-005-01.wav         (first audio part)
+├── scene-005-02.wav         (second audio part)
+├── scene-005-03.wav         (third audio part - if needed)
+└── ...
+```
+
+**How it works:**
+- Audio parts are automatically detected by the `-01`, `-02`, `-03` suffix pattern
+- Parts are sorted numerically and played sequentially on the timeline
+- Total duration is calculated by combining all parts
+- No gaps between audio parts (continuous playback)
+- Mix of single and split audio files is supported
+
+**Example:**
+- `scene-005.wav` → Single audio file (works as before)
+- `scene-006-01.wav`, `scene-006-02.wav` → Split audio (automatically concatenated)
+
 ## Usage
 
 ### Basic Command

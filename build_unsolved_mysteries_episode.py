@@ -48,13 +48,37 @@ def natural_key(s: str):
 
 def extract_scene_number(filename: str):
     """
-    Dosya adından scene numarasını çıkarır.
-    Örnek: "unsolved_mysteries_20251126_093506-scene-000.jpeg" → 0
+    Extract scene number from filename.
+    Example: "unsolved_mysteries_20251126_093506-scene-000.jpeg" → 0
+
+    DEPRECATED: Use extract_scene_and_part() for new code.
     """
     match = re.search(r'scene-(\d+)', filename)
     if match:
         return int(match.group(1))
     return None
+
+
+def extract_scene_and_part(filename: str) -> tuple:
+    """
+    Extract scene number and optional part number from filename.
+
+    Supports TTS-generated split audio files:
+        "scene-005.wav" → (5, None)
+        "scene-005-01.wav" → (5, 1)
+        "scene-005-02.wav" → (5, 2)
+
+    Returns: (scene_num, part_num) where part_num is None for non-split files
+    """
+    # Pattern: scene-(\d+)(?:-(\d+))?
+    # First group: scene number (required)
+    # Second group: part number (optional, for split audio files)
+    match = re.search(r'scene-(\d+)(?:-(\d+))?', filename)
+    if match:
+        scene_num = int(match.group(1))
+        part_num = int(match.group(2)) if match.group(2) else None
+        return (scene_num, part_num)
+    return (None, None)
 
 
 def to_file_url_localhost(p: str) -> str:
@@ -442,7 +466,7 @@ def main():
 
     files = os.listdir(folder)
 
-    # Scene numarasına göre grupla
+    # Group by scene number (supports split audio files)
     scene_files = {}
 
     for f in files:
@@ -450,7 +474,7 @@ def main():
         if not os.path.isfile(full_path):
             continue
 
-        scene_num = extract_scene_number(f)
+        scene_num, part_num = extract_scene_and_part(f)
         if scene_num is None:
             continue
 
@@ -459,18 +483,36 @@ def main():
             continue
 
         if scene_num not in scene_files:
-            scene_files[scene_num] = {}
+            scene_files[scene_num] = {'audio_parts': []}
 
         if media_type == 'audio':
-            scene_files[scene_num]['audio'] = full_path
+            scene_files[scene_num]['audio_parts'].append((part_num, full_path))
         elif media_type == 'image':
             scene_files[scene_num]['image'] = full_path
 
-    # Sadece hem image hem audio'su olan scene'leri al
+    # Sort audio parts numerically (None comes first, then 1, 2, 3...)
+    for scene_num in scene_files:
+        if 'audio_parts' in scene_files[scene_num]:
+            parts = scene_files[scene_num]['audio_parts']
+            parts.sort(key=lambda x: (x[0] is not None, x[0] if x[0] is not None else 0))
+            scene_files[scene_num]['audio_parts'] = parts
+
+    # Validate scenes have both image and audio parts
     valid_scenes = []
     for scene_num, files_dict in scene_files.items():
-        if 'image' in files_dict and 'audio' in files_dict:
+        has_image = 'image' in files_dict
+        has_audio = 'audio_parts' in files_dict and len(files_dict['audio_parts']) > 0
+
+        if has_image and has_audio:
             valid_scenes.append(scene_num)
+        elif has_image or has_audio:
+            # Warn about incomplete scenes
+            missing = []
+            if not has_image:
+                missing.append("image")
+            if not has_audio:
+                missing.append("audio")
+            print(f"[WARNING] Scene {scene_num:03d} missing: {', '.join(missing)}")
 
     if not valid_scenes:
         raise SystemExit("No matching scene-XXX.jpeg/wav pairs found.")
@@ -490,19 +532,29 @@ def main():
 
     for scene_num in valid_scenes:
         image_path = scene_files[scene_num]['image']
-        audio_path = scene_files[scene_num]['audio']
+        audio_parts = scene_files[scene_num]['audio_parts']
 
-        # Audio metadata
-        audio_meta = get_audio_metadata(audio_path)
+        # Calculate total duration from all audio parts
+        total_duration = 0.0
+        samplerate = None
+        audio_paths = []
+
+        for part_num, audio_path in audio_parts:
+            audio_meta = get_audio_metadata(audio_path)
+            total_duration += audio_meta['duration']
+            if samplerate is None:
+                samplerate = audio_meta['samplerate']
+            audio_paths.append(audio_path)
 
         scene_data[scene_num] = {
             'image_path': image_path,
-            'audio_path': audio_path,
-            'audio_duration': audio_meta['duration'],
-            'audio_samplerate': audio_meta['samplerate'],
+            'audio_paths': audio_paths,  # List of audio file paths
+            'audio_duration': total_duration,  # Combined duration
+            'audio_samplerate': samplerate,
         }
 
-        print(f"  scene-{scene_num:03d}: audio={audio_meta['duration']:.1f}s")
+        parts_info = f" ({len(audio_paths)} parts)" if len(audio_paths) > 1 else ""
+        print(f"  scene-{scene_num:03d}: audio={total_duration:.1f}s{parts_info}")
 
     # Background music metadata
     intro_bg_meta = get_audio_metadata(intro_bg_path)
@@ -744,30 +796,48 @@ def main():
 
     video_track1_xml = "    <track>\n" + "".join(video_clip_xmls) + "".join(transition_xmls) + "    </track>\n"
 
-    # A1 Track (Narration)
+    # A1 Track (Narration) - Support split audio files
     audio_clip_a1_xmls = []
+    audio_clip_index = 1
+
     for item in timeline:
         scene_num = item['scene_num']
-        a_start = sec_to_frames(item['audio_start'], fps)
-        a_end = sec_to_frames(item['audio_end'], fps)
-        a_in = 0
-        a_out = a_end - a_start
+        scene_audio_paths = scene_data[scene_num]['audio_paths']
 
-        clip = make_clipitem_audio(
-            idx=scene_num + 1,
-            name=os.path.basename(scene_data[scene_num]['audio_path']),
-            file_url=to_file_url_localhost(scene_data[scene_num]['audio_path']),
-            start=a_start,
-            end=a_end,
-            in_f=a_in,
-            out_f=a_out,
-            fps=fps,
-            samplerate=scene_data[scene_num]['audio_samplerate'],
-            atrack_index=1,
-            achannel=1,
-            id_prefix="a"
-        )
-        audio_clip_a1_xmls.append(clip)
+        # Calculate start time for first audio part
+        current_audio_start_sec = item['audio_start']
+
+        # Create a clip for each audio part (sequential, no gaps)
+        for audio_path in scene_audio_paths:
+            # Get metadata for this specific audio part
+            part_meta = get_audio_metadata(audio_path)
+            part_duration_sec = part_meta['duration']
+
+            # Convert to frames
+            a_start = sec_to_frames(current_audio_start_sec, fps)
+            a_end = sec_to_frames(current_audio_start_sec + part_duration_sec, fps)
+            a_in = 0
+            a_out = a_end - a_start
+
+            clip = make_clipitem_audio(
+                idx=audio_clip_index,
+                name=os.path.basename(audio_path),
+                file_url=to_file_url_localhost(audio_path),
+                start=a_start,
+                end=a_end,
+                in_f=a_in,
+                out_f=a_out,
+                fps=fps,
+                samplerate=part_meta['samplerate'],
+                atrack_index=1,
+                achannel=1,
+                id_prefix="a"
+            )
+            audio_clip_a1_xmls.append(clip)
+
+            # Update start time for next part (no gaps)
+            current_audio_start_sec += part_duration_sec
+            audio_clip_index += 1
 
     audio_track1_xml = "    <track>\n" + "".join(audio_clip_a1_xmls) + "    </track>\n"
 
